@@ -170,6 +170,25 @@ def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
     try:
         from gateway.status import _pid_exists
         if not _pid_exists(pid):
+            # A "dead" verdict from the liveness probe must never override the stronger
+            # evidence: /proc still carrying the SAME incarnation (pid + boot-relative start
+            # time) proves the owner is alive. Measured 21/11/2026: a sweep terminalized 31
+            # claims of the live gateway (pid 1696630, fingerprint unchanged) as
+            # "Scheduler restarted ...", and the dispatcher's handoff then raised instead of
+            # firing — the tick was lost. A misread liveness probe must not rewrite state.
+            if started_at is not None:
+                try:
+                    from gateway.status import start_time_fingerprints_match
+                    current = _process_start_time(pid)
+                    if current is not None and start_time_fingerprints_match(started_at, current):
+                        logger.warning(
+                            "cron.executions: liveness probe reported pid %s dead, but start-time "
+                            "fingerprint %s still matches: treating owner as ALIVE "
+                            "(probe false negative)", pid, started_at,
+                        )
+                        return True
+                except Exception:
+                    return True  # cannot re-check -> cannot prove death
             return False
     except Exception:
         return True  # fail safe: inability to prove death must not rewrite state
@@ -297,6 +316,29 @@ def mark_execution_handoff_pending(execution_id: str) -> Optional[dict[str, Any]
         record = _fetch(conn, execution_id)
     _emit_execution_state(record)
     return record
+
+
+def describe_execution_claim(execution_id: str) -> str:
+    """Compact expected/actual claim summary for dispatch-failure diagnostics.
+
+    The handoff RuntimeError used to say only that the claim changed, which left no way to
+    prove WHO changed it (measured 21/11/2026: 20 lost ticks with no owner recorded).
+    """
+    expected = f"expected process_id={_PROCESS_ID} pid={os.getpid()}"
+    try:
+        with _transaction() as conn:
+            row = conn.execute(
+                "SELECT status, process_id, pid, handoff_pending FROM executions WHERE id=?",
+                (str(execution_id),),
+            ).fetchone()
+    except Exception as exc:
+        return f"{expected}; claim unreadable: {type(exc).__name__}: {exc}"
+    if row is None:
+        return f"{expected}; row missing"
+    return (
+        f"{expected}; actual status={row['status']} process_id={row['process_id']} "
+        f"pid={row['pid']} handoff_pending={row['handoff_pending']}"
+    )
 
 
 def adopt_claimed_execution(execution_id: str) -> Optional[dict[str, Any]]:

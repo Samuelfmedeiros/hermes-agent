@@ -3623,8 +3623,16 @@ def _launch_external_cron_worker(job: dict) -> bool:
         return False
 
     if mark_execution_handoff_pending(execution_id) is None:
+        # Diagnostics must never turn a dispatch failure into a different exception: a gateway
+        # process that imported cron.executions before this helper existed has no attribute for
+        # it, so a hard import here would raise ImportError instead of the claim error.
+        try:
+            from cron.executions import describe_execution_claim
+            _claim_detail = " (" + describe_execution_claim(execution_id) + ")"
+        except Exception:
+            _claim_detail = ""
         raise RuntimeError(
-            "cron execution claim changed before external worker handoff"
+            "cron execution claim changed before external worker handoff" + _claim_detail
         )
 
     _ensure_cron_dir(handoff_dir)
