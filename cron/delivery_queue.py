@@ -143,7 +143,14 @@ def _connect() -> sqlite3.Connection:
     from hermes_cli.sqlite_util import open_db
 
     path = _path()
-    conn = open_db(path, db_label="cron/deliveries.db", synchronous_full=True, initialize=_initialize_schema)
+    # 30s: enqueue() opens with BEGIN IMMEDIATE, and the driver default (5s) failed a whole tick
+    # with "database is locked" on 25/11/2026 while the host was saturated (load 49, 44 threads in
+    # D) and the gateway held the write lock past 5s — the delivery had already gone out, but the
+    # marker turned the run into last_status=error. Same knob executions.db uses since c89ce4a6b6.
+    conn = open_db(
+        path, db_label="cron/deliveries.db", synchronous_full=True,
+        busy_timeout_ms=30000, initialize=_initialize_schema,
+    )
     try:
         path.chmod(0o600)
     except OSError:
