@@ -313,6 +313,21 @@ def _tool_guidance_block(agent: Any) -> Optional[str]:
     return " ".join(g for g in tool_guidance if g) or None
 
 
+def _config_compact_skill_categories() -> frozenset[str]:
+    """``skills.compact_categories`` do config: categorias que o operador quer só por NOME no
+    índice (descrição omitida, toda skill continua listada e carregável via ``skill_view``).
+
+    Existe porque um perfil com catálogo grande (raiz: 1.193 skills, 107 KB de índice) paga
+    ~27k tokens por turno só de descrição. Demotar categorias inteiras corta isso sem esconder
+    nenhuma skill — o oposto de ``skills.disabled``, que tira a skill do alcance do agente."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = ((load_config_readonly().get("skills") or {}).get("compact_categories") or [])
+        return frozenset(str(c).strip() for c in raw if str(c).strip())
+    except Exception:
+        return frozenset()
+
+
 def _skills_prompt(agent: Any) -> str:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
     categories to names-only — never hidden, every name stays visible."""
@@ -322,11 +337,12 @@ def _skills_prompt(agent: Any) -> str:
     avail_toolsets = {model_tools.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
     try:
         from agent.coding_context import coding_compact_skill_categories
-        _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
+        _compact_cats = set(coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd()))
     except Exception:
-        _compact_cats = frozenset()
+        _compact_cats = set()
+    _compact_cats |= _config_compact_skill_categories()
     return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
-                                         compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent))
+                                         compact_categories=frozenset(_compact_cats) or None, skills_dir_override=_agent_skills_dir(agent))
 
 
 def _auto_load_parts(agent: Any) -> list[str]:
