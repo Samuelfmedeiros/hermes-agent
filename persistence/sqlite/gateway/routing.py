@@ -15,10 +15,12 @@ from typing import Any, Optional
 from persistence.sqlite._state.errors import StateDbReplacedError
 from persistence import JsonValue, SessionId, SessionRowMissing
 from persistence.core.artifacts import SessionArtifacts
+from persistence.authority.vocabulary import RETRY_HORIZON_S
 from persistence.gateway.routing import (
     ORPHAN_ADOPTION_MAX_GAP_S, NeverActivePrune, NeverActiveSession, OrphanReport, RecoveredPeerSession,
-    TopicAlreadyLinked, TopicBinding, normalize_topic_profile_name,
+    TopicAlreadyLinked, TopicBinding, normalize_topic_profile_name, route_namespace,
 )
+from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
 
 from .._backend import SQLiteStore, register_repository, translated
 from ..conversation._store.core import _session_row_dict
@@ -28,8 +30,8 @@ from ..conversation.sessions import session_record
 from ._local_lineage import hand_off_conversations, moved_receipts
 from ._routes import (
     _COMPRESSION_LINEAGE_CTE, _ORPHAN_CONTIGUITY_DONORS_SQL, _ORPHAN_LINEAGE_DONOR_SQL, _ORPHANS_SQL,
-    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, ROUTE_RETIRED_SQL, apply_telegram_topic_migration, fence_shared_routes,
-    route_retired_params,
+    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, ROUTE_RETIRED_SQL, ROUTE_FENCE_PREFIX, apply_telegram_topic_migration,
+    fence_shared_routes, route_retired_params,
 )
 
 __all__ = ["SQLiteRoutingRepository"]
@@ -116,15 +118,83 @@ class SQLiteRoutingRepository:
                 for k, v in entries.items() if k and v]
 
         def _do(conn):
-            conn.execute("DELETE FROM gateway_routing WHERE scope = ?", (routing_scope,))
-            if rows:
+            all_rows = rows
+            # The old INSERT ran ROUTE_RETIRED_SQL once per row, with two json_extract
+            # subqueries over state_meta. With thousands of routes that held the single
+            # writer mutex for a minute. Read the retirement state once and filter in
+            # Python; semantics are the same, writes are plain INSERTs.
+            markers = {}
+            fences = {}
+            for key, value in conn.execute(
+                "SELECT key, value FROM state_meta WHERE key LIKE ? OR key LIKE ?",
+                (RETIRED_PREFIX + '%', ROUTE_FENCE_PREFIX + '%'),
+            ):
+                if key.startswith(RETIRED_PREFIX):
+                    markers[key[len(RETIRED_PREFIX):]] = value
+                elif key.startswith(ROUTE_FENCE_PREFIX):
+                    fences[key[len(ROUTE_FENCE_PREFIX):]] = value
+            sessions = {row[0] for row in conn.execute("SELECT id FROM sessions")}
+
+            def _obj(raw):
+                try:
+                    value = json.loads(raw)
+                except (TypeError, ValueError):
+                    return None
+                return value if isinstance(value, dict) else None
+
+            kept_rows = []
+            for row in rows:
+                try:
+                    parsed = json.loads(row['entry'])
+                except (TypeError, ValueError) as exc:
+                    raise sqlite3.OperationalError("malformed JSON") from exc
+                sid = parsed.get('session_id') if isinstance(parsed, dict) else None
+                if sid is None:
+                    kept_rows.append(row)
+                    continue
+                sid = str(sid)
+                ns = row['ns']
+                retired = False
+                marker = markers.get(sid)
+                if marker is not None:
+                    if ns == 'main':
+                        retired = True
+                    else:
+                        marker_obj = _obj(marker)
+                        if marker_obj is None or marker_obj.get('own') is None:
+                            retired = True
+                if not retired:
+                    fence = fences.get(f'{ns}:{sid}')
+                    if fence is not None:
+                        fence_obj = _obj(fence)
+                        expired = False
+                        if fence_obj is not None and fence_obj.get('expires'):
+                            try:
+                                expired = fence_obj.get('retired_at') < now - RETRY_HORIZON_S
+                            except TypeError:
+                                expired = False
+                        if not expired and (ns != 'main' or sid not in sessions):
+                            retired = True
+                if not retired:
+                    kept_rows.append(row)
+
+            existing = {row[0]: row[1] for row in conn.execute(
+                "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))}
+            desired = {row['key']: row['entry'] for row in kept_rows}
+            delete_keys = [key for key in existing if key not in desired]
+            if delete_keys:
+                conn.executemany(
+                    "DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                    [(routing_scope, key) for key in delete_keys])
+            changed_rows = [row for row in kept_rows if existing.get(row['key']) != row['entry']]
+            if changed_rows:
                 conn.executemany(
                     "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
-                    "SELECT :scope, :key, :entry, :now WHERE NOT " + ROUTE_RETIRED_SQL,
-                    rows)
-            kept = {r[0] for r in conn.execute(
-                "SELECT session_key FROM gateway_routing WHERE scope = ?", (routing_scope,))}
-            return {row['key'] for row in rows} - kept
+                    "VALUES (:scope, :key, :entry, :now) "
+                    "ON CONFLICT(scope, session_key) DO UPDATE SET "
+                    "entry_json = excluded.entry_json, updated_at = excluded.updated_at",
+                    changed_rows)
+            return {row['key'] for row in all_rows} - set(desired)
         with translated():
             holder = self._store.holder()
             return holder._execute_write(_do)
