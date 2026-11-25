@@ -56,7 +56,7 @@ def _connect() -> sqlite3.Connection:
 
     path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
     _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", synchronous_full=True, initialize=_initialize_schema)
+    return open_db(path, db_label="cron/executions.db", synchronous_full=True, busy_timeout_ms=30000, initialize=_initialize_schema)
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
@@ -316,6 +316,19 @@ def mark_execution_handoff_pending(execution_id: str) -> Optional[dict[str, Any]
         record = _fetch(conn, execution_id)
     _emit_execution_state(record)
     return record
+
+
+class ExecutionClaimLost(RuntimeError):
+    """This process no longer owns the execution row, so the handoff must not be dispatched.
+
+    The row stopped matching ``status='claimed' AND process_id AND pid`` because another owner
+    adopted it or terminalized it (reclaim sweep, watchdog, operator cancel). That is a
+    recoverable race, not a job failure: the owner that changed the row owns its outcome, so
+    reporting a crash failure here would ping the job's failure lane for a tick this process no
+    longer owns — and ``mark_job_run(False)`` would overwrite the other owner's accounting.
+    Measured 21/11/2026: a liveness false-negative reclaimed 31 live claims and this path raised
+    a plain RuntimeError, producing 19 spurious failure alerts.
+    """
 
 
 def describe_execution_claim(execution_id: str) -> str:

@@ -2778,6 +2778,18 @@ def run_one_job(
         try:
             handed_off = _launch_external_cron_worker(job)
         except Exception as handoff_error:
+            from cron.executions import ExecutionClaimLost
+            if isinstance(handoff_error, ExecutionClaimLost):
+                # Recoverable race, not a job failure: the execution row was adopted or
+                # terminalized by another owner, and that owner owns the outcome. Delivering a
+                # crash failure here pings the failure lane for a tick this process no longer
+                # owns, and mark_job_run(False) would overwrite the other owner's accounting
+                # (measured 21/11/2026: 19 spurious alerts from a liveness false-negative).
+                logger.warning(
+                    "Job '%s': claim lost before external worker handoff; dispatch skipped: %s",
+                    job["id"], handoff_error,
+                )
+                return True
             # Arbitrary waiter errors must not claim dispatch failure or resend
             # a worker's notice. A recovered unknown execution is different:
             # its worker never committed a terminal outcome.
@@ -3627,11 +3639,13 @@ def _launch_external_cron_worker(job: dict) -> bool:
         # process that imported cron.executions before this helper existed has no attribute for
         # it, so a hard import here would raise ImportError instead of the claim error.
         try:
-            from cron.executions import describe_execution_claim
+            from cron.executions import ExecutionClaimLost, describe_execution_claim
             _claim_detail = " (" + describe_execution_claim(execution_id) + ")"
+            _claim_exc: type = ExecutionClaimLost
         except Exception:
             _claim_detail = ""
-        raise RuntimeError(
+            _claim_exc = RuntimeError
+        raise _claim_exc(
             "cron execution claim changed before external worker handoff" + _claim_detail
         )
 
