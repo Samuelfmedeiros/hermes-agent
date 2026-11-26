@@ -134,24 +134,16 @@ class SQLiteRoutingRepository:
         rows = [{'scope': routing_scope, 'key': k, **route_retired_params(k, v, now)}
                 for k, v in entries.items() if k and v]
 
-        def _do(conn):
-            # 25/11/2026: instrumentacao de custo. Escrever o indice inteiro ja virou diff, mas
-            # ainda ha picos de ~12s segurando o writer mutex. Medir por fase antes de otimizar
-            # as cegas: assim o proximo log diz se e leitura de markers/sessions, parse do JSON
-            # das entradas ou o INSERT/DELETE em si.
-            _t0 = time.perf_counter()
-            all_rows = rows
-            # The old INSERT ran ROUTE_RETIRED_SQL once per row, with two json_extract
-            # subqueries over state_meta. With thousands of routes that held the single
-            # writer mutex for a minute. Read the retirement state once and filter in
-            # Python; semantics are the same, writes are plain INSERTs.
-            markers = {}
-            fences = {}
-            # 25/11/2026: LIKE com prefixo faz SCAN de todo o state_meta (~400 MB de
-            # policies) — medido 802 ms por write e identificado como a fase "meta" dos
-            # picos de 12s. Range sargavel usa o PRIMARY KEY: mesmas 1223 linhas em 9 ms.
-            # Os prefixos são literais gerados pelo código, sem variação de caixa.
-            for key, value in conn.execute(
+        # 25/11/2026: as LEITURAS (state_meta, sessions, indice) chegavam a 22s num
+        # banco de 1,4GB sob carga, DENTRO do writer mutex — travavam todos os outros
+        # writers e o event loop. Fazemos o snapshot ANTES de pedir o mutex; _do abaixo
+        # so compara e escreve (medido ~0,01s).
+        store = self._store.holder()
+        _t_read0 = time.perf_counter()
+        with translated(), store._read_ctx() as read_conn:
+            markers: dict[str, str] = {}
+            fences: dict[str, str] = {}
+            for key, value in read_conn.execute(
                 "SELECT key, value FROM state_meta "
                 "WHERE (key >= ? AND key < ?) OR (key >= ? AND key < ?)",
                 (RETIRED_PREFIX, RETIRED_PREFIX + '\uffff',
@@ -161,9 +153,14 @@ class SQLiteRoutingRepository:
                     markers[key[len(RETIRED_PREFIX):]] = value
                 elif key.startswith(ROUTE_FENCE_PREFIX):
                     fences[key[len(ROUTE_FENCE_PREFIX):]] = value
-            _t_meta = time.perf_counter()
-            sessions = {row[0] for row in conn.execute("SELECT id FROM sessions")}
-            _t_sessions = time.perf_counter()
+            sessions = {row[0] for row in read_conn.execute("SELECT id FROM sessions")}
+            existing = {row[0]: row[1] for row in read_conn.execute(
+                "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))}
+        _t_read = time.perf_counter() - _t_read0
+
+        def _do(conn):
+            _t0 = time.perf_counter()
+            all_rows = rows
 
             def _obj(raw):
                 try:
@@ -204,10 +201,7 @@ class SQLiteRoutingRepository:
                     kept_rows.append(row)
 
             _t_parse = time.perf_counter()
-            existing = {row[0]: row[1] for row in conn.execute(
-                "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))}
             desired = {row['key']: row['entry'] for row in kept_rows}
-            _t_existing = time.perf_counter()
             delete_keys = [key for key in existing if key not in desired]
             if delete_keys:
                 conn.executemany(
@@ -223,17 +217,15 @@ class SQLiteRoutingRepository:
                     changed_rows)
             _t_done = time.perf_counter()
             total = _t_done - _t0
-            if total > 1.0:
+            if total > 1.0 or _t_read > 1.0:
                 logger.warning(
-                    "replace_routing_entries lento: %.2fs (meta %.2fs, sessions %.2fs, parse %.2fs, "
-                    "leitura de rotas %.2fs, escrita %.2fs) linhas=%d mantidas=%d deletadas=%d alteradas=%d",
-                    total, _t_meta - _t0, _t_sessions - _t_meta, _t_parse - _t_sessions,
-                    _t_existing - _t_parse, _t_done - _t_existing,
+                    "replace_routing_entries lento: mutex %.2fs + leitura_fora %.2fs "
+                    "(diff %.2fs, escrita %.2fs) linhas=%d mantidas=%d deletadas=%d alteradas=%d",
+                    total, _t_read, _t_parse - _t0, _t_done - _t_parse,
                     len(rows), len(kept_rows), len(delete_keys), len(changed_rows))
             return {row['key'] for row in all_rows} - set(desired)
         with translated():
-            holder = self._store.holder()
-            return holder._execute_write(_do)
+            return store._execute_write(_do)
 
     def fence_retired_routes(self, session_ids: Iterable[str], *, namespace: str, expiring: Iterable[str] = ()) -> None:
         ids = sorted({str(sid) for sid in session_ids if sid})
