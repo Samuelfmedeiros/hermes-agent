@@ -118,6 +118,11 @@ class SQLiteRoutingRepository:
                 for k, v in entries.items() if k and v]
 
         def _do(conn):
+            # 25/11/2026: instrumentacao de custo. Escrever o indice inteiro ja virou diff, mas
+            # ainda ha picos de ~12s segurando o writer mutex. Medir por fase antes de otimizar
+            # as cegas: assim o proximo log diz se e leitura de markers/sessions, parse do JSON
+            # das entradas ou o INSERT/DELETE em si.
+            _t0 = time.perf_counter()
             all_rows = rows
             # The old INSERT ran ROUTE_RETIRED_SQL once per row, with two json_extract
             # subqueries over state_meta. With thousands of routes that held the single
@@ -133,7 +138,9 @@ class SQLiteRoutingRepository:
                     markers[key[len(RETIRED_PREFIX):]] = value
                 elif key.startswith(ROUTE_FENCE_PREFIX):
                     fences[key[len(ROUTE_FENCE_PREFIX):]] = value
+            _t_meta = time.perf_counter()
             sessions = {row[0] for row in conn.execute("SELECT id FROM sessions")}
+            _t_sessions = time.perf_counter()
 
             def _obj(raw):
                 try:
@@ -178,9 +185,11 @@ class SQLiteRoutingRepository:
                 if not retired:
                     kept_rows.append(row)
 
+            _t_parse = time.perf_counter()
             existing = {row[0]: row[1] for row in conn.execute(
                 "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))}
             desired = {row['key']: row['entry'] for row in kept_rows}
+            _t_existing = time.perf_counter()
             delete_keys = [key for key in existing if key not in desired]
             if delete_keys:
                 conn.executemany(
@@ -194,6 +203,15 @@ class SQLiteRoutingRepository:
                     "ON CONFLICT(scope, session_key) DO UPDATE SET "
                     "entry_json = excluded.entry_json, updated_at = excluded.updated_at",
                     changed_rows)
+            _t_done = time.perf_counter()
+            total = _t_done - _t0
+            if total > 1.0:
+                logger.warning(
+                    "replace_routing_entries lento: %.2fs (meta %.2fs, sessions %.2fs, parse %.2fs, "
+                    "leitura de rotas %.2fs, escrita %.2fs) linhas=%d mantidas=%d deletadas=%d alteradas=%d",
+                    total, _t_meta - _t0, _t_sessions - _t_meta, _t_parse - _t_sessions,
+                    _t_existing - _t_parse, _t_done - _t_existing,
+                    len(rows), len(kept_rows), len(delete_keys), len(changed_rows))
             return {row['key'] for row in all_rows} - set(desired)
         with translated():
             holder = self._store.holder()
