@@ -147,9 +147,15 @@ class SQLiteRoutingRepository:
             # Python; semantics are the same, writes are plain INSERTs.
             markers = {}
             fences = {}
+            # 25/11/2026: LIKE com prefixo faz SCAN de todo o state_meta (~400 MB de
+            # policies) — medido 802 ms por write e identificado como a fase "meta" dos
+            # picos de 12s. Range sargavel usa o PRIMARY KEY: mesmas 1223 linhas em 9 ms.
+            # Os prefixos são literais gerados pelo código, sem variação de caixa.
             for key, value in conn.execute(
-                "SELECT key, value FROM state_meta WHERE key LIKE ? OR key LIKE ?",
-                (RETIRED_PREFIX + '%', ROUTE_FENCE_PREFIX + '%'),
+                "SELECT key, value FROM state_meta "
+                "WHERE (key >= ? AND key < ?) OR (key >= ? AND key < ?)",
+                (RETIRED_PREFIX, RETIRED_PREFIX + '\uffff',
+                 ROUTE_FENCE_PREFIX, ROUTE_FENCE_PREFIX + '\uffff'),
             ):
                 if key.startswith(RETIRED_PREFIX):
                     markers[key[len(RETIRED_PREFIX):]] = value
