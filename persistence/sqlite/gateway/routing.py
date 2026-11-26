@@ -5,6 +5,7 @@ sequence of them) through the store holder."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
 import sqlite3
@@ -38,6 +39,22 @@ __all__ = ["SQLiteRoutingRepository"]
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
+
+
+@functools.lru_cache(maxsize=20000)
+def _entry_session_id(entry_json: str) -> Optional[str]:
+    """session_id de uma entrada serializada, memoizado por conteúdo.
+
+    25/11/2026: o write do índice inteiro (milhares de rotas) reparseava TODAS as
+    entradas dentro do writer mutex a cada chamada; com 4.875 rotas isso é vários
+    segundos de json.loads por gravação. O valor é função pura da string, então o
+    cache é seguro e limitado (o pior caso é recomputar entradas novas)."""
+    try:
+        parsed = json.loads(entry_json)
+    except (TypeError, ValueError) as exc:
+        raise sqlite3.OperationalError("malformed JSON") from exc
+    sid = parsed.get('session_id') if isinstance(parsed, dict) else None
+    return str(sid) if sid is not None else None
 
 
 class SQLiteRoutingRepository:
@@ -151,15 +168,10 @@ class SQLiteRoutingRepository:
 
             kept_rows = []
             for row in rows:
-                try:
-                    parsed = json.loads(row['entry'])
-                except (TypeError, ValueError) as exc:
-                    raise sqlite3.OperationalError("malformed JSON") from exc
-                sid = parsed.get('session_id') if isinstance(parsed, dict) else None
+                sid = _entry_session_id(row['entry'])
                 if sid is None:
                     kept_rows.append(row)
                     continue
-                sid = str(sid)
                 ns = row['ns']
                 retired = False
                 marker = markers.get(sid)
