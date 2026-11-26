@@ -62,6 +62,10 @@ class SQLiteRoutingRepository:
 
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
+        # 25/11/2026: indice por scope em memoria. A leitura completa do gateway_routing
+        # custava ate 22s num banco de 1,4GB sob carga (mesmo saindo do mutex). O gateway
+        # e o unico escritor destes escopos; qualquer outra via de escrita invalida o cache.
+        self._index_cache: dict[str, dict[str, str]] = {}
 
     def _own_profile_name(self) -> Optional[str]:
         return _own_profile_name(self._store.holder())
@@ -110,6 +114,7 @@ class SQLiteRoutingRepository:
             return 0
         self._store.holder()._write_sql(
             "DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?", doomed, many=True)
+        self._index_cache.clear()
         return len(doomed)
 
     # ── writes ──────────────────────────────────────────────────────────────
@@ -128,6 +133,7 @@ class SQLiteRoutingRepository:
                 {'scope': routing_scope, 'key': session_key,
                  **route_retired_params(session_key, entry_json, time.time())},
             )
+            self._index_cache.clear()
 
     def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "") -> set[str]:
         now = time.time()
@@ -154,8 +160,11 @@ class SQLiteRoutingRepository:
                 elif key.startswith(ROUTE_FENCE_PREFIX):
                     fences[key[len(ROUTE_FENCE_PREFIX):]] = value
             sessions = {row[0] for row in read_conn.execute("SELECT id FROM sessions")}
-            existing = {row[0]: row[1] for row in read_conn.execute(
-                "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))}
+            existing = self._index_cache.get(routing_scope)
+            if existing is None:
+                existing = {row[0]: row[1] for row in read_conn.execute(
+                    "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))}
+                self._index_cache[routing_scope] = existing
         _t_read = time.perf_counter() - _t_read0
 
         def _do(conn):
@@ -215,6 +224,8 @@ class SQLiteRoutingRepository:
                     "ON CONFLICT(scope, session_key) DO UPDATE SET "
                     "entry_json = excluded.entry_json, updated_at = excluded.updated_at",
                     changed_rows)
+            # indice em memoria passa a refletir o snapshot que acabamos de gravar
+            self._index_cache[routing_scope] = dict(desired)
             _t_done = time.perf_counter()
             total = _t_done - _t0
             if total > 1.0 or _t_read > 1.0:
