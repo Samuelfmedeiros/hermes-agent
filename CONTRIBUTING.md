@@ -167,6 +167,15 @@ To run one command in the environment without activating a shell, use
 script or tool in this repository, so the commands below also work without
 `just`. The lefthook pre-commit hook calls the same recipes.
 
+**The lint gate resolves ruff by PATH, not by pin alone** (measured 02/12/2026):
+`scripts/code_health/ruff_runner.py` looks for the pinned `ruff` in the environment's
+`bin/`, then `ruff` on `PATH`, then `uvx ruff@<pin>` — and when none of the three
+resolves it **fails the commit** ("code health needs ruff <pin>; found none")
+instead of skipping the hook. On a host where the only install is `~/.local/bin/ruff`
+and it already matches the pin, commit with `PATH="$HOME/.local/bin:$PATH" git commit
+...`. Never bypass the gate with `--no-verify`: a skipped check is exactly where the
+code-health findings hide.
+
 | Recipe | Runs |
 |---|---|
 | `just setup` | `setup-hermes.sh --runtime-only --test-environment` (PowerShell: `setup-hermes.ps1 -RuntimeOnly`) |

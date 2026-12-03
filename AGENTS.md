@@ -71,6 +71,15 @@ recipes); a new command is a `scripts/` file plus a recipe. The `HX0xx`/`PS-P0x`
 fixes are in `scripts/code_health/config.py`; `# noqa` does not waive a finding,
 `# health: allow <RULE> -- <why>` does.
 
+**Commit gate is loud, not silent (measured 02/12/2026):** the pre-commit ruff job
+(`just ruff` → `scripts/code_health/ruff_runner.py`) resolves the pinned ruff
+(`ruff==0.15.22` in pyproject's dev group) from the PM env's `bin/`, then `ruff` on
+`PATH`, then `uvx ruff@<pin>` — with none of them found it FAILS the commit instead of
+skipping the hook. On this host the only install is `~/.local/bin/ruff`, already at the
+pin (0.15.22), so commit with `PATH="$HOME/.local/bin:$PATH" git commit ...`. Never
+`--no-verify` to get past it: a skipped gate is exactly where the code-health findings
+hide (the fix for #2319 only exists because this gate ran).
+
 ## Project Structure
 
 The filesystem is canonical. Load-bearing entry points:
