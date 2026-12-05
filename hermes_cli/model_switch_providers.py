@@ -103,11 +103,11 @@ def _fetch_picker_live_models(
 
     if callable(api_key):
         # Let the catalog cache decide whether any token or network I/O is needed.
-        return cached_fetch_api_models(
+        return _so_free_picker_models(cached_fetch_api_models(
             api_key, api_url, timeout=timeout, headers=headers, api_mode=api_mode,
             fetch_models=lambda: _fetch_picker_live_models(
                 materialize_probe_api_key(api_key), api_url, native_catalog_provider,
-                preserve_native_models, headers, timeout, api_mode, cache=False))
+                preserve_native_models, headers, timeout, api_mode, cache=False)), api_url)
 
     candidate_headers = _get_ollama_native_headers(api_url, api_key=api_key)
 
@@ -156,7 +156,18 @@ def _fetch_picker_live_models(
         api_url = _normalize_openai_base_url(api_url)
     generic_models = (cached_fetch_api_models if cache else fetch_api_models)(
         api_key, api_url, timeout=timeout, headers=resolved_headers, api_mode=api_mode)
+    generic_models = _so_free_picker_models(generic_models, api_url)
     return generic_models if generic_models or use_native else None
+
+
+def _so_free_picker_models(rows, api_url):
+    """04/12/2026 — Samuel: "tira da lista os modelos pagos do openrouter".
+
+    Só ids ":free" do OpenRouter entram na lista do picker, em qualquer caminho
+    (vivo ou cache). Catálogo ao vivo: ~466 ids, a maioria paga."""
+    if rows is None or "openrouter.ai" not in str(api_url or "").lower():
+        return rows
+    return [m for m in rows if str(m).endswith(":free")]
 
 
 # Process-level guard: the prewarm thread is spawned at most once per process, otherwise a

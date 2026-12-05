@@ -645,6 +645,14 @@ def _fetch_live_catalog_index(url: str, timeout: float, opener) -> Optional[tupl
     return live_items, live_by_id
 
 
+def _so_free_openrouter(rows: list) -> list:
+    """04/12/2026 — Samuel: "tira da lista os modelos pagos do openrouter".
+
+    Degradação sem rede (cache/manifesto/snapshot) também só pode devolver gratuito:
+    tudo que não termina em ``:free`` fica de fora."""
+    return [r for r in rows if str(r[0]).endswith(":free")]
+
+
 def fetch_openrouter_models(
     timeout: float = 8.0, *, force_refresh: bool = False, cache_only: bool = False) -> list[tuple[str, str]]:
     """Return the curated OpenRouter picker list, refreshed from the live catalog when possible.
@@ -668,7 +676,7 @@ def fetch_openrouter_models(
                 profile_slot_set(_me, "_openrouter_catalog_cache", disk)
             return list(disk)
     if cache_only:
-        return list(OPENROUTER_MODELS)
+        return _so_free_openrouter(OPENROUTER_MODELS)
 
     # Remote catalog manifest first, in-repo snapshot when unreachable; the live /v1/models filter
     # (tool support, free pricing) is applied on top either way.
@@ -681,7 +689,7 @@ def fetch_openrouter_models(
 
     live = _fetch_live_catalog_index(_OPENROUTER_CATALOG_URL, timeout, _urlopen_model_catalog_request)
     if live is None:
-        return list(cached or fallback)
+        return _so_free_openrouter(cached or fallback)
     live_items, live_by_id = live
 
     # Free warm-up for the reasoning-capability cache: same payload the caps fetch would pull.
@@ -700,14 +708,18 @@ def fetch_openrouter_models(
         # Hide models that don't advertise tool-calling support — hermes-agent requires it and surfacing
         # them leads to immediate runtime failures when the user selects them. Ported from
         # Kilo-Org/kilocode#9068.
+        # 04/12/2026 — Samuel: "tira da lista os modelos pagos do openrouter".
+        # Gratuito entra com badge "free"; PAGO é EXCLUÍDO — antes só perdia o badge.
+        if not _openrouter_model_is_free(live_item.get("pricing")):
+            continue
         if preferred_id == silent_default:
             desc = "default"  # keep the silent-default badge through the live refresh
         else:
-            desc = "free" if _openrouter_model_is_free(live_item.get("pricing")) else ""
+            desc = "free"
         curated.append((preferred_id, desc))
 
     if not curated:
-        return list(cached or fallback)
+        return _so_free_openrouter(cached or fallback)
     if not curated[0][1]:
         curated[0] = (curated[0][0], "recommended")
     profile_slot_set(_me, "_openrouter_catalog_cache", curated)
@@ -1530,7 +1542,14 @@ _PROVIDER_CATALOG_FETCHERS: dict[str, Any] = {
 # live-first keyed Zen/Go pickers filter through this so a stale live listing can never route
 # into a 400/403 (#111749).
 _OPENCODE_FREE_EXCLUDED_MODELS = frozenset(
-    {"ox-alpha-free", "deepseek-v4-flash-free", "x-preview-f-free"}
+    {
+        "ox-alpha-free",
+        "deepseek-v4-flash-free",
+        "x-preview-f-free",
+        # 2026-12-01: mortos na API real (Zen 400 / Go 404) mas ainda listados.
+        "tidepool-alpha-free",
+        "kimi-k2.7-code",
+    }
 )
 
 
@@ -2581,9 +2600,20 @@ def cached_fetch_api_models(
     without minting a command token before cache admission."""
     from hermes_cli.model_switch_providers import _NativePickerModelList
 
+    def _so_free(rows):
+        # 04/12/2026 — Samuel: "tira da lista os modelos pagos do openrouter".
+        # Regra do dono para o OpenRouter em TODOS os caminhos do picker (leitura do
+        # cache, resposta ao vivo e gravação): só ids ":free" entram. O catálogo ao
+        # vivo tem ~466 ids, a maioria paga.
+        if rows is None or "openrouter.ai" not in normalized_url:
+            return rows
+        if isinstance(rows, _NativePickerModelList):
+            return _NativePickerModelList([m for m in rows if str(m).endswith(":free")])
+        return [m for m in rows if str(m).endswith(":free")]
+
     def _catalog(entry):
         rows = (_NativePickerModelList if entry.get("native_catalog") else list)(entry["models"])
-        return _chat_catalog_rows(rows)
+        return _chat_catalog_rows(_so_free(rows))
 
     def _entry(live, at=None):
         return {**_cache_entry(fp, live, at), "native_catalog": isinstance(live, _NativePickerModelList)}
@@ -2632,7 +2662,7 @@ def cached_fetch_api_models(
     if cache_only:
         return None
 
-    live = _live()
+    live = _so_free(_live())
     if live or isinstance(live, _NativePickerModelList):
         stored = _entry(live, now)
         _store_cache_entry(cache_key, stored)
