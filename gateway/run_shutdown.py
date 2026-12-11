@@ -1698,7 +1698,20 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 lambda: _interrupt_async(reason=f"gateway shutdown ({phase})", resumable=True),
             )
 
+        def _cancel_queued_cron_jobs_step() -> list:
+            # Cancel submissions still waiting for a pool worker / host slot BEFORE marking
+            # started work: a queued job that slipped through would start during the drain and
+            # run without its tool subprocess (cancel-vs-started race in cron.scheduler).
+            _cancelled = GatewayShutdownMixin._cancel_queued_cron_jobs()
+            if _cancelled:
+                logger.warning(
+                    "Shutdown (%s): cancelled %d queued cron job(s): %s",
+                    phase, len(_cancelled), ", ".join(_cancelled),
+                )
+            return _cancelled
+
         _step("process_registry.kill_all", _kill_processes)
+        _step("cancel_queued_cron_jobs", _cancel_queued_cron_jobs_step)
         _marked_cron_jobs = _step("mark_running_jobs_interrupted", _mark_cron_interrupted) or []
         _step("async interrupt_all", _interrupt_delegations)
         def _cleanup_environments() -> None:

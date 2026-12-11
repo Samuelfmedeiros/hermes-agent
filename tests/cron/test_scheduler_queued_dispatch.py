@@ -246,3 +246,17 @@ def test_started_wins_race_with_cancellation_snapshot(monkeypatch, tmp_path):
 
     assert created == ["first", "second", "third"]
     assert sched.get_running_job_ids() == frozenset()
+
+
+def test_shutdown_drain_wires_queued_cancellation():
+    """The gateway shutdown sequence must call _cancel_queued_cron_jobs, not just define it."""
+    import gateway.run_shutdown as run_shutdown_module
+    from pathlib import Path
+
+    source = Path(run_shutdown_module.__file__).read_text(encoding="utf-8")
+    assert "def _cancel_queued_cron_jobs" in source
+    call_sites = [
+        line for line in source.splitlines()
+        if "_cancel_queued_cron_jobs" in line and "def _cancel_queued_cron_jobs" not in line
+    ]
+    assert call_sites, "_cancel_queued_cron_jobs definido mas nunca chamado no drain"
