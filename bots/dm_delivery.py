@@ -596,6 +596,16 @@ def _run_delivery(argv: list[str], dm_file: str, *, stdin_file: bool,
     The optional peer stdin transport remains an explicit remote route, never a
     fallback after local admission. Background processes wait for delivery only.
     """
+    # 11/12/2026 — mão reversa (item C): esta entrega bot-mode vira delegação no
+    # mailbox A2A do Yurumi, para haver UMA lista (o sweep converte depois).
+    # Roda no processo filho (runner), então entra em vigor sem reload do
+    # gateway. Fail-open total: a ponte nunca atrasa/bloqueia a entrega.
+    try:
+        from bots.yurumi_bridge import registrar_delegacao
+
+        registrar_delegacao(argv, dm_file, profile_home=profile_home, author=author)
+    except Exception:
+        pass
     # The live consumer owns turn admission; never compete for its CLI lease.
     if not stdin_file:
         home = profile_home or _local_delivery_home(argv)

@@ -94,6 +94,7 @@ def test_run_delivery_never_retries_a_local_turn(monkeypatch, tmp_path, capsys):
 
     dm = tmp_path / "dm.txt"
     dm.write_text("hello")
+    monkeypatch.setenv("HERMES_YURUMI_BRIDGE", "0")  # ponte off: este teste prova "zero subprocesso"
     monkeypatch.setattr(bot_mode_dm.subprocess, "run",
                         lambda argv, **k: pytest.fail("local runner must not execute inference"))
     rc = bot_mode_dm._run_delivery(["hermes", "-p", "ops", "chat"], str(dm), stdin_file=False)
