@@ -232,6 +232,16 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         fires = sys.modules.get("gateway.cron_fire")  # not loaded = no fire admitted
         return fires.admissions_in_flight() if fires is not None else 0
 
+    @staticmethod
+    def _cancel_queued_cron_jobs() -> list:
+        """Cancel work still waiting for a cron executor worker; started jobs keep draining."""
+        try:
+            from cron.scheduler import cancel_queued_jobs
+            return cancel_queued_jobs()
+        except Exception as exc:
+            logger.debug("Failed cancelling queued cron jobs during shutdown: %s", exc)
+            return []
+
     def _active_cron_job_count(self) -> int:
         """Cron jobs currently executing — they run outside ``_running_agents``; 0 if cron can't import.
 

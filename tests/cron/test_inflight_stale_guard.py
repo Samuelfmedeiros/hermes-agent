@@ -251,6 +251,8 @@ class TestStaleInflightSweep:
         sched._running_job_ids.add(sched._inflight_key(job["id"], tmp_path))
         sched._running_since[sched._inflight_key(job["id"], tmp_path)] = time.time() - 10 * 60 * 60
         sched._running_futures[sched._inflight_key(job["id"], tmp_path)] = fut
+        # A claim with a genuinely executing future is started work (direct-worker path).
+        sched._started_job_ids.add(sched._inflight_key(job["id"], tmp_path))
 
         with patch.object(sched, "_get_hermes_home", return_value=tmp_path):
             assert sched.sweep_stale_inflight([job]) == []
@@ -285,7 +287,10 @@ class TestStaleInflightSweep:
         with patch.object(sched, "mark_job_run") as mark, \
              patch.object(sched, "_get_hermes_home", return_value=tmp_path):
             assert sched.sweep_stale_inflight([job]) == []
-        assert job["id"] in sched.get_running_job_ids()
+        # Pending-sentinel claim: dedup still holds, but it is not started work
+        # for the shutdown drain (it has no worker running it yet).
+        assert job["id"] not in sched.get_running_job_ids()
+        assert sched.is_job_running(job["id"], home=tmp_path)
         mark.assert_not_called()
 
     def test_finite_repeat_job_released_without_mark_job_run(self, tmp_path):

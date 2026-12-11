@@ -598,6 +598,16 @@ def _inflight_home_path(home_key: str) -> Path:
 # In-flight state below is keyed by ``_inflight_key``; the public accessors still report bare job
 # ids so host-wide consumers (shutdown drain, idle-exit, metrics) see the union across profiles.
 _running_job_ids: set = set()
+# Subset whose executor worker actually entered ``_run_and_release``. ``_running_job_ids`` also
+# contains queued submissions for dedup; only this subset is started work for the shutdown drain.
+_started_job_ids: set = set()
+try:
+    _HOST_PARALLEL_LIMIT = max(1, int(os.environ.get("HERMES_CRON_HOST_MAX_PARALLEL", "2")))
+except (TypeError, ValueError):
+    _HOST_PARALLEL_LIMIT = 2
+# Limite compartilhado por TODOS os perfis: 1 worker por perfil ainda podia
+# significar dezenas de jobs pesados concorrentes no mesmo host.
+_HOST_JOB_SLOTS = threading.BoundedSemaphore(_HOST_PARALLEL_LIMIT)
 _running_fire_owners: dict[tuple, dict[object, tuple[Optional[str], Path]]] = {}
 # Parent gateway threads waiting on genuinely restart-safe workers (scoped + no_agent).
 # Shutdown must not misclassify these as in-process runs: kill_all cannot reach their scope.
@@ -645,16 +655,28 @@ _INFLIGHT_MIN_ALLOWANCE_MINUTES = 30.0
 _interrupted_job_ids: set = set()
 
 
-def get_running_job_ids() -> frozenset[str]:
-    """Thread-safe snapshot of executing job IDs (dispatch until ``_process_job`` returns). Read by
-    the gateway shutdown drain, otherwise blind to cron work (runs outside ``_running_agents``).
+def _started_inflight_keys_locked() -> set[tuple]:
+    """Started work, excluding executor-queued claims; caller holds ``_running_lock``.
 
-    _drain_active_agents``) reads this to treat in-flight cron work as active the same way it already treats
-    in-flight chat sessions via ``_running_agents`` — cron jobs run through their own thread pool here,
-    entirely outside that dict, so without this the drain is structurally blind to them (#60432).
+    A missing future is legacy/direct in-flight state and fails awake. Executor submissions are
+    marked at the worker's first instruction; ``Future.running()`` covers direct registrations.
+    """
+    started = set(_running_fire_owners)
+    for key in _running_job_ids:
+        future = _running_futures.get(key)
+        if key in _started_job_ids or future is None:
+            started.add(key)
+    return started
+
+
+def get_running_job_ids() -> frozenset[str]:
+    """Thread-safe snapshot of job IDs whose worker started, read by the gateway shutdown drain.
+
+    Queued submissions remain in ``_running_job_ids`` for per-profile dedup, but are not active
+    work and must not hold the drain open.
     """
     with _running_lock:
-        return frozenset(key[1] for key in _running_job_ids | _running_fire_owners.keys())
+        return frozenset(key[1] for key in _started_inflight_keys_locked())
 
 
 def get_running_job_details() -> list[dict]:
@@ -668,7 +690,7 @@ def get_running_job_details() -> list[dict]:
              "elapsed_s": round(now - _running_since[key], 1) if key in _running_since else None,
              "worker_pid": _running_worker_pids.get(key),
              "restart_safe": key in _scope_isolated_job_ids}
-            for key in sorted(_running_job_ids | _running_fire_owners.keys())
+            for key in sorted(_started_inflight_keys_locked())
         ]
 
 
@@ -797,12 +819,35 @@ def try_register_running_job(job_id: str, *, owner=None, future=_FUTURE_PENDING)
         if not admitted or key in _running_job_ids:
             return False
         _running_job_ids.add(key)
+        # Direct workers já nascem iniciados; submissions do executor só entram
+        # neste conjunto depois de adquirir a vaga global em _run_and_release.
+        if future is not _FUTURE_PENDING and future.running():
+            _started_job_ids.add(key)
         # Same critical section as the add: no window where an in-flight id lacks an age the sweep
         # can bound. Sentinel is replaced by the real future once ``pool.submit`` returns.
         _running_since[key] = time.time()
         _running_futures[key] = future
         _running_registration_owners[key] = owner
         return True
+
+
+def _release_running_job_locked(key: tuple, owner=None) -> None:
+    """Release one in-flight registration; caller MUST hold ``_running_lock``.
+
+    Used where the release must be atomic with another decision (e.g. the
+    cancel-vs-started race in ``cancel_queued_jobs``), where re-acquiring the
+    non-reentrant lock would deadlock.
+    """
+    if owner is not None and _running_registration_owners.get(key) is not owner:
+        return
+    _running_registration_owners.pop(key, None)
+    _running_job_ids.discard(key)
+    _started_job_ids.discard(key)
+    _running_since.pop(key, None)
+    _running_allowance_s.pop(key, None)
+    _running_futures.pop(key, None)
+    _running_worker_pids.pop(key, None)
+    _scope_isolated_job_ids.discard(key)
 
 
 def release_running_job(
@@ -817,15 +862,52 @@ def release_running_job(
     """
     key = _inflight_key(job_id, home)
     with _running_lock:
-        if owner is not None and _running_registration_owners.get(key) is not owner:
-            return
-        _running_registration_owners.pop(key, None)
-        _running_job_ids.discard(key)
-        _running_since.pop(key, None)
-        _running_allowance_s.pop(key, None)
-        _running_futures.pop(key, None)
-        _running_worker_pids.pop(key, None)
-        _scope_isolated_job_ids.discard(key)
+        _release_running_job_locked(key, owner)
+
+
+def _acquire_host_slot(registration_owner: threading.Event) -> bool:
+    """Espera cancelável da vaga global; nunca retorna com o evento já sinalizado."""
+    while not registration_owner.is_set():
+        if _HOST_JOB_SLOTS.acquire(timeout=0.1):
+            if registration_owner.is_set():
+                _HOST_JOB_SLOTS.release()
+                return False
+            return True
+    return False
+
+
+def cancel_queued_jobs() -> list[str]:
+    """Cancel executor-queued submissions and release their dedup owners; never cancel started work.
+
+    The submission's done callback clears a one-shot ``run_claim``; recurring occurrences keep
+    their durable ``pending_slot`` for restoration. No execution row exists before worker start.
+    """
+    with _running_lock:
+        started = _started_inflight_keys_locked()
+        candidates = [
+            (key, _running_futures.get(key), _running_registration_owners.get(key))
+            for key in _running_job_ids - started
+        ]
+    cancelled = []
+    for key, future, owner in candidates:
+        if future is None or future is _FUTURE_PENDING:
+            continue
+        # Revalida SOB o lock: entre o snapshot e esta decisão o worker pode ter
+        # adquirido a vaga e virado started. Nesse caso o job é trabalho real e o
+        # cancelamento não pode tocá-lo nem liberar o dedup (#race snapshot/started).
+        with _running_lock:
+            if key in _started_job_ids or _running_registration_owners.get(key) is not owner:
+                continue
+            # Future.cancel() só funciona antes do primeiro instruction. Um worker
+            # RUNNING esperando a vaga global precisa do evento para acordar e sair;
+            # sinalizar + liberar o registro sob o mesmo lock torna a decisão atômica
+            # com o bloco que marca started em _run_and_release.
+            if isinstance(owner, threading.Event):
+                owner.set()
+            _release_running_job_locked(key, owner)
+        future.cancel()
+        cancelled.append(key[1])
+    return sorted(cancelled)
 
 
 def _inflight_min_allowance_minutes() -> float:
@@ -1071,6 +1153,7 @@ def sweep_stale_inflight(due_jobs: Optional[list] = None) -> list:
                 continue
             _running_registration_owners.pop(key, None)
             _running_job_ids.discard(key)
+            _started_job_ids.discard(key)
             _running_since.pop(key, None)
             _running_allowance_s.pop(key, None)
             _running_futures.pop(key, None)
@@ -4144,7 +4227,7 @@ def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor, p
         _not_dispatched_shutdown()
         _clear_run_claim_best_effort()
         return None
-    registration_owner = object()
+    registration_owner = threading.Event()
     if not try_register_running_job(job_id, owner=registration_owner):
         logger.info("Job '%s' already running — skipping", job_label)
         return None
@@ -4152,45 +4235,92 @@ def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor, p
     # ``ctx.run``, where the per-profile cron scope is not bound, so releasing without it would
     # discard the LAUNCH home's key and leak every secondary profile's claim.
     _claim_home = _get_hermes_home()
-    # Record the attempt before dispatch; recovery marks abandoned rows unknown (no retry).
-    execution = None
     try:
-        execution = create_execution(
-            job_id, source="builtin", scheduled_instant=job.get("_scheduled_instant"))
-        dispatched_job = dict(job, execution_id=execution["id"])
-        note_cron_execution(dispatched_job)
         _ctx = contextvars.copy_context()
-    except Exception as execution_err:
-        # Release the claim so the next tick retries instead of wedging "already running".
+    except Exception as preparation_err:
         release_running_job(job_id, home=_claim_home, owner=registration_owner)
         _clear_run_claim_best_effort()
-        if execution is not None:  # the receipt was persisted; a later step failed
-            settle_unstarted_execution(execution["id"], job_id, (
-                f"Dispatch preparation failed: {type(execution_err).__name__}: {execution_err}"))
-        logger.exception("Job '%s' not dispatched: %s failed: %s", job_label,
-                         "execution creation" if execution is None else "dispatch preparation",
-                         execution_err)
+        logger.exception("Job '%s' not dispatched: dispatch preparation failed: %s",
+                         job_label, preparation_err)
         return None
 
-    def _run_and_release(j=dispatched_job, ctx=_ctx, home=_claim_home):
+    def _run_and_release(j=job, ctx=_ctx, home=_claim_home):
+        # Espera aqui não é trabalho iniciado: só entra no drain depois da vaga
+        # global. O claim de dedup continua existindo, mas sem criar execution.
+        if not _acquire_host_slot(registration_owner):
+            release_running_job(j["id"], home=home, owner=registration_owner)
+            ctx.run(_clear_run_claim_best_effort)
+            return None
+        key = _inflight_key(j["id"], home)
+        # Decisão atômica sob o lock: ou este worker vira started, ou o
+        # cancelamento ganhou (evento set / dono substituído) e o job aborta sem
+        # criar execution. Um e apenas um dos lados vence — nunca os dois.
+        with _running_lock:
+            if _running_registration_owners.get(key) is registration_owner and not registration_owner.is_set():
+                _started_job_ids.add(key)
+                started = True
+            else:
+                started = False
+        if not started:
+            release_running_job(j["id"], home=home, owner=registration_owner)
+            _HOST_JOB_SLOTS.release()
+            ctx.run(_clear_run_claim_best_effort)
+            return None
+        execution = None
         try:
-            return ctx.run(process_job, j)
+            try:
+                def _prepare_dispatch():
+                    nonlocal execution
+                    execution = create_execution(
+                        j["id"], source="builtin", scheduled_instant=j.get("_scheduled_instant"))
+                    dispatched = dict(j, execution_id=execution["id"])
+                    note_cron_execution(dispatched)
+                    return dispatched
+
+                # The ledger and metrics must use the firing profile, not the pool thread's
+                # launch-home context. Nothing is persisted while this callable waits in the pool.
+                dispatched_job = ctx.run(_prepare_dispatch)
+            except Exception as execution_err:
+                def _cleanup_failed_start():
+                    _clear_run_claim_best_effort()
+                    if execution is not None:
+                        settle_unstarted_execution(execution["id"], j["id"], (
+                            f"Dispatch preparation failed: {type(execution_err).__name__}: {execution_err}"))
+
+                ctx.run(_cleanup_failed_start)
+                logger.exception("Job '%s' not dispatched: %s failed: %s", job_label,
+                                 "execution creation" if execution is None else "dispatch preparation",
+                                 execution_err)
+                return None
+            return ctx.run(process_job, dispatched_job)
         finally:
             release_running_job(j["id"], home=home, owner=registration_owner)
+            _HOST_JOB_SLOTS.release()
 
     try:
         fut = pool.submit(_run_and_release)
     except Exception as submit_err:
         release_running_job(job_id, home=_claim_home, owner=registration_owner)
         _clear_run_claim_best_effort()
-        finish_execution(
-            execution["id"], success=False, error=f"Executor dispatch failed: {submit_err}")
         if isinstance(submit_err, RuntimeError) and _interpreter_shutting_down(submit_err):
             _not_dispatched_shutdown()
         else:
             logger.error("Job '%s' not dispatched: %s", job_label, submit_err)
         return None
 
+    def _release_if_cancelled(done_future, ctx=_ctx, home=_claim_home):
+        if not done_future.cancelled():
+            return
+        # A future cancelled before its first instruction never enters _run_and_release's finally.
+        # add_done_callback also handles cancellation winning before this callback is attached.
+        registration_owner.set()
+        ctx.run(_clear_run_claim_best_effort)
+        release_running_job(job_id, home=home, owner=registration_owner)
+        logger.warning(
+            "Job '%s' cancelled before its worker started; occurrence left eligible for a later tick",
+            job_label)
+
+    fut.add_done_callback(_release_if_cancelled)
     with _running_lock:
         _submit_key = _inflight_key(job_id, _claim_home)
         if _running_registration_owners.get(_submit_key) is registration_owner:
