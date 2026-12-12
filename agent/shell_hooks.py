@@ -86,10 +86,26 @@ def _utc_now_iso() -> str:
 
 def _payload_fields(kwargs: dict[str, Any]) -> dict[str, Any]:
     """Common stdin/POST payload fields (shared with outbound webhooks); key order is wire order."""
-    try:
-        cwd = str(Path.cwd())
-    except OSError:
-        cwd = ""
+    # The command's OWN directory, not this process's. Measured 11–12/12/2026: a
+    # ``pre_tool_call`` shell hook that decides by repo (``protecao-git-restore.sh``
+    # looks for the repo marker / protected-path names) received ``os.getcwd()`` of
+    # the agent process — ``~/.hermes/hermes-agent`` for the gateway — so
+    # ``git restore`` inside a protected repo was ALLOWED, and the same hook fired
+    # directly with ``--cwd <repo>`` blocked it (rc=2). ``Path.cwd()`` stays the
+    # fallback for tools that carry no directory (and for the CLI surface).
+    args = kwargs.get("args") if isinstance(kwargs.get("args"), dict) else None
+    cwd = ""
+    if args:
+        for _k in ("workdir", "cwd", "working_dir", "working_directory"):
+            _v = args.get(_k)
+            if isinstance(_v, str) and _v.strip():
+                cwd = _v.strip()
+                break
+    if not cwd:
+        try:
+            cwd = str(Path.cwd())
+        except OSError:
+            cwd = ""
     from hermes_cli.profiles import get_active_profile_name
     from agent.delegation_context import owned_kanban_task
     extra = {k: v for k, v in kwargs.items() if k not in _TOP_LEVEL_PAYLOAD_KEYS}

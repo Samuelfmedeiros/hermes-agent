@@ -75,6 +75,36 @@ class TestSerializePayload:
         payload = json.loads(raw)
         assert payload["tool_input"] is None
 
+    def test_cwd_vem_do_workdir_do_comando_nao_do_processo(self):
+        """O hook precisa saber o diretório do COMANDO, não o do agente.
+
+        Medido 11–12/12/2026: um hook que decide por repositório
+        (``protecao-git-restore.sh`` procura o marcador/nomes de repo
+        protegidos) recebia ``os.getcwd()`` do processo do gateway, então
+        ``git restore`` dentro de um repo protegido passava — enquanto o
+        mesmo hook disparado direto com ``--cwd <repo>`` bloqueava (rc=2).
+        """
+        for campo in ("workdir", "cwd", "working_dir", "working_directory"):
+            payload = json.loads(shell_hooks._serialize_payload(
+                "pre_tool_call",
+                {"tool_name": "terminal",
+                 "args": {"command": "git restore f.txt", campo: "/repo/alvo"}},
+            ))
+            assert payload["cwd"] == "/repo/alvo", campo
+
+    def test_cwd_cai_para_o_processo_sem_diretorio_no_comando(self):
+        payload = json.loads(shell_hooks._serialize_payload(
+            "pre_tool_call", {"tool_name": "terminal", "args": {"command": "ls"}},
+        ))
+        assert payload["cwd"] == str(Path.cwd())
+
+    def test_workdir_vazio_nao_apaga_o_cwd_do_processo(self):
+        payload = json.loads(shell_hooks._serialize_payload(
+            "pre_tool_call",
+            {"tool_name": "terminal", "args": {"command": "ls", "workdir": "  "}},
+        ))
+        assert payload["cwd"] == str(Path.cwd())
+
 
 # ── Matcher behaviour ─────────────────────────────────────────────────────
 
