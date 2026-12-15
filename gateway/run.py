@@ -46,7 +46,7 @@ from agent.turn_context import compression_made_progress
 from agent.session_activity import ActivityProvenance, AwakeIdleMeter
 from hermes_cli.config import config_exists
 from hermes_cli.terminal_env import apply_terminal_env
-from gateway.run_common import _csv_or_list_to_set
+from gateway.run_common import _csv_or_list_to_set, _strip_leading_pretool_chatter
 from gateway.run_resume_evidence import unanswered_tool_calls_record
 from hermes_cli.fallback_config import pre_agent_fallback_notice
 from gateway.turn_executor import _UnboundedThreadExecutor
@@ -702,6 +702,10 @@ def _sanitize_gateway_final_response(platform: Any, text: str) -> str:
     # See #7921.
     if str(text).strip().startswith(INTERRUPT_WAITING_FOR_MODEL_PREFIX):
         return ""
+
+    text, dropped = _strip_leading_pretool_chatter(text)
+    if dropped:
+        logger.info("gateway final response: dropped %d leading pre-tool narration paragraphs", dropped)
 
     redacted = _redact_gateway_user_facing_secrets(str(text))
     if _looks_like_gateway_provider_error(redacted):

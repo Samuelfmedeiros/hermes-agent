@@ -255,6 +255,39 @@ def test_chat_gateways_keep_normal_answers(platform):
 
 
 @pytest.mark.parametrize("platform", CHAT_PLATFORMS)
+def test_chat_gateways_strip_only_leading_pretool_chatter(platform):
+    """Narration before a structured report is noise; the report is delivered intact."""
+    raw = (
+        "Boa provocação.\n\n"
+        "Deixa eu verificar o estado.\n\n"
+        "Enquanto o find roda, vou revisar os arquivos.\n\n"
+        "Vou fechar o relatório.\n\n"
+        "### Execução\n\n"
+        "- Card #4292 resolvido em `gateway/run.py`."
+    )
+    expected = "### Execução\n\n- Card #4292 resolvido em `gateway/run.py`."
+
+    sanitized = _sanitize_gateway_final_response(platform, raw)
+
+    assert sanitized == expected
+    assert _sanitize_gateway_final_response(platform, sanitized) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Vou verificar o card #4292.\n\n### Execução\n\nFeito.",
+        "Vou verificar. O serviço continua UP.\n\n### Execução\n\nFeito.",
+        "Deixa eu verificar.\n\nResposta sem seção estruturada.",
+        "### Execução\n\nDeixa eu verificar.",
+    ],
+)
+def test_chat_gateways_preserve_facts_and_unstructured_answers(raw):
+    """IDs, substantive prose and narration outside the prefix must never be discarded."""
+    assert _sanitize_gateway_final_response("telegram", raw) == raw
+
+
+@pytest.mark.parametrize("platform", CHAT_PLATFORMS)
 def test_chat_gateways_drop_interrupt_sentinel(platform):
     """The interrupt-while-waiting sentinel is metadata, not a reply (#7921)."""
     sentinel = "Operation interrupted: waiting for model response (1.7s elapsed)."
