@@ -55,7 +55,8 @@ def _clean_inflight():
     with the fix, and clearing them keeps the same file hermetic on both.
     """
     sched._running_job_ids.clear()
-    for attr in ("_running_since", "_running_futures", "_forced_releases"):
+    for attr in ("_running_since", "_running_futures", "_forced_releases",
+                 "_started_job_ids", "_running_registration_owners"):
         obj = getattr(sched, attr, None)
         if obj is not None:
             obj.clear()
@@ -63,7 +64,8 @@ def _clean_inflight():
         sched._forced_release_count = 0
     yield
     sched._running_job_ids.clear()
-    for attr in ("_running_since", "_running_futures", "_forced_releases"):
+    for attr in ("_running_since", "_running_futures", "_forced_releases",
+                 "_started_job_ids", "_running_registration_owners"):
         obj = getattr(sched, attr, None)
         if obj is not None:
             obj.clear()
@@ -505,3 +507,297 @@ class TestLedgerTerminalReconciliation:
         assert job_id not in sched.get_running_job_ids()
         assert sched.get_inflight_guard_stats()["forced_releases"] == 1
         mark.assert_not_called()  # authoritative ledger row, no synthetic failure
+
+
+class TestSlotStarvedRelease:
+    """The pending_slot storm: a claim whose worker never started because it is
+    parked in ``_acquire_host_slot`` waiting for a GLOBAL host slot.
+
+    The wedge (job ``012f6d36394d``, 17/12/2026): the gateway multiplexes every
+    profile in ONE process, and the host slot pool is process-global
+    (``_HOST_JOB_SLOTS``, default 2). A claim submitted behind other long jobs
+    never reaches ``_started_job_ids`` — it sits queued, future alive but not
+    started — while its dedup claim in ``_running_job_ids`` makes every later
+    fire log ``already running — skipping``. The result is 296 jobs with
+    ``pending_slot`` stamped and zero fires. Past the allowance that queued
+    claim IS the wedge: it must be released, its registration Event signalled
+    (the same atomic pattern ``cancel_queued_jobs`` uses) and its future
+    cancelled, so the parked worker aborts instead of double-dispatching the
+    job when a slot frees.
+    """
+
+    def _inject_queued_claim(self, job_id, home, *, age_hours=6, event=None):
+        """A claim registered but never started: live future, not in
+        ``_started_job_ids``, past its allowance, waiting for a host slot."""
+        import concurrent.futures
+
+        key = sched._inflight_key(job_id, home)
+        event = threading.Event() if event is None else event
+        sched._running_job_ids.add(key)
+        sched._running_since[key] = time.time() - age_hours * 60 * 60
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        sched._running_futures[key] = fut
+        sched._running_registration_owners[key] = event
+        return fut, event
+
+    def test_queued_for_slot_claim_released_past_allowance(self, tmp_path):
+        """A queued-for-slot claim past its allowance must be released and
+        reported, ending the 'already running — skipping' starvation."""
+        job = _job()
+        job_id = job["id"]
+        fut, event = self._inject_queued_claim(job_id, tmp_path)
+        assert not fut.done()
+
+        with patch.object(sched, "mark_job_run") as mark, \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            released = sched.sweep_stale_inflight([job])
+
+        assert job_id in released
+        assert job_id not in sched.get_running_job_ids()
+        assert event.is_set()          # the parked worker learns to abort
+        assert fut.cancelled()        # and its future is cancelled
+        assert sched.get_inflight_guard_stats()["forced_releases"] == 1
+        mark.assert_called_once()
+
+    def test_slot_starved_release_logs_reason_and_future_state(self, tmp_path):
+        """The WARNING must identify the wedge class (``reason=slot-starved``,
+        ``future=queued-for-slot``) so the incident is diagnosable from logs."""
+        job = _job()
+        job_id = job["id"]
+        self._inject_queued_claim(job_id, tmp_path)
+
+        with patch.object(sched, "mark_job_run"), \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path), \
+             patch.object(sched, "logger") as mock_logger:
+            sched.sweep_stale_inflight([job])
+
+        warnings = [
+            c for c in mock_logger.warning.call_args_list
+            if c.args and "cron.inflight.forced_release" in str(c.args[0])
+        ]
+        assert warnings, "no forced_release warning emitted"
+        reason, name, logged_id, age, allowance, future_state = warnings[0].args
+        assert reason == "slot-starved"
+        assert logged_id == job_id
+        assert name == job["name"]
+        assert age > allowance          # age is what qualified it as stale
+        assert future_state == "queued-for-slot"
+
+    def test_queued_for_slot_claim_kept_within_allowance(self, tmp_path):
+        """A queued claim INSIDE its allowance is a slot wait like any other
+        and must not be released — releasing it would double-dispatch."""
+        job = _job()
+        job_id = job["id"]
+        fut, event = self._inject_queued_claim(job_id, tmp_path, age_hours=0.25)  # 15m
+
+        with patch.object(sched, "mark_job_run") as mark, \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            released = sched.sweep_stale_inflight([job])
+
+        assert released == []
+        assert event.is_set() is False
+        assert fut.cancelled() is False
+        assert mark.assert_not_called() is None
+
+    def test_started_worker_is_never_slot_starved(self, tmp_path):
+        """Once the worker acquires the slot and becomes started work it is
+        real execution, however long it runs — never slot-starved."""
+        job = _job()
+        job_id = job["id"]
+        fut, event = self._inject_queued_claim(job_id, tmp_path)
+        sched._started_job_ids.add(sched._inflight_key(job_id, tmp_path))
+
+        with patch.object(sched, "mark_job_run") as mark, \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            released = sched.sweep_stale_inflight([job])
+
+        assert released == []
+        assert job_id in sched.get_running_job_ids()
+        assert event.is_set() is False
+        assert fut.cancelled() is False
+        mark.assert_not_called()
+
+    def test_slot_starved_release_does_not_consume_finite_repeat(self, tmp_path):
+        """A forced release is not a run: the finite repeat budget is preserved
+        and the row stays in place so the job re-fires normally."""
+        job = _job(repeat={"times": 1, "completed": 0})
+        job_id = job["id"]
+        self._inject_queued_claim(job_id, tmp_path)
+
+        with patch.object(sched, "mark_job_run") as mark, \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            released = sched.sweep_stale_inflight([job])
+
+        assert job_id in released
+        mark.assert_not_called()
+        assert sched.get_inflight_guard_stats()["forced_releases"] == 1
+
+    def test_released_slot_claim_can_be_registered_again(self, tmp_path):
+        """After release the dedup claim is gone, so the SAME job can be
+        registered again — the refire that was being starved actually happens."""
+        job = _job()
+        job_id = job["id"]
+        fut, event = self._inject_queued_claim(job_id, tmp_path)
+
+        with patch.object(sched, "mark_job_run") as mark, \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            assert sched.sweep_stale_inflight([job]) == [job_id]
+        mark.assert_called_once()
+
+        # The dedup claim no longer reports the job as running...
+        assert sched.is_job_running(job_id, home=tmp_path) is False
+        # ...and a fresh registration succeeds (the next fire can proceed).
+        new_owner = threading.Event()
+        with patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            assert sched.try_register_running_job(job_id, owner=new_owner)
+
+
+def _inject_queued_for_slot_claim(job_id: str, home, *, age_seconds: float,
+                                  minutes: int = 60) -> tuple:
+    """Simulate a submission parked in ``_acquire_host_slot``: a LIVE future that
+    never became ``started`` (so it is not active work) while the dedup claim
+    blocks every later fire ("already running — skipping").
+
+    Returns ``(key, future, registration_event)`` — the worker's own objects —
+    so the test can assert what the release does to them.
+    """
+    import concurrent.futures
+    import threading
+
+    key = sched._inflight_key(job_id, home)
+    fut: concurrent.futures.Future = concurrent.futures.Future()
+    registration_event = threading.Event()
+    sched._running_job_ids.add(key)
+    sched._running_since[key] = time.time() - age_seconds
+    sched._running_futures[key] = fut
+    sched._running_registration_owners[key] = registration_event
+    # NOT in ``_started_job_ids``: the worker is queued waiting for a global
+    # host slot, never running the job.
+    return key, fut, registration_event
+
+
+class TestSlotStarvedRelease:
+    """The pending_slot storm: with ``_HOST_JOB_SLOTS`` exhausted elsewhere, an
+    executor submission parks in ``_acquire_host_slot`` forever. Its dedup claim
+    (registered BEFORE ``pool.submit`` returned) then makes every later tick
+    log "already running — skipping", so the job never runs again and its
+    ``pending_slot`` stamp accumulates in ``jobs.json`` (incident: job
+    ``012f6d36394d``, 296 jobs wedged this way on 2026-12-17).
+
+    Past the allowance a queued-for-slot claim is NOT healthy work: the worker
+    is not executing anything. The sweep must release the claim, cancel the
+    future and set the worker's registration Event (the same atomic pattern as
+    ``cancel_queued_jobs``) so the parked worker aborts instead of running the
+    job late when a slot frees — which would double-dispatch.
+    """
+
+    def test_queued_for_slot_claim_is_released_past_allowance(self, tmp_path):
+        """The core release: claim, future, age bookkeeping all cleared."""
+        import concurrent.futures  # noqa: F401  (documents the future type)
+
+        job = _job(minutes=30)
+        key, fut, owner_event = _inject_queued_for_slot_claim(
+            job["id"], tmp_path, age_seconds=5 * 60 * 60)
+
+        with patch.object(sched, "mark_job_run"), \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            released = sched.sweep_stale_inflight([job])
+
+        assert job["id"] in released
+        assert job["id"] not in sched.get_running_job_ids()
+        assert key not in sched._running_job_ids
+        assert key not in sched._running_since
+        assert key not in sched._running_futures
+        assert sched.get_inflight_guard_stats()["forced_releases"] == 1
+
+    def test_slot_starved_release_signals_owner_and_cancels_future(self, tmp_path):
+        """The parked worker must be told to abort: registration Event set and
+        the future cancelled — otherwise it runs the job late on slot release.
+        """
+        job = _job(minutes=30)
+        key, fut, owner_event = _inject_queued_for_slot_claim(
+            job["id"], tmp_path, age_seconds=5 * 60 * 60)
+        assert not owner_event.is_set()
+        assert not fut.cancelled()
+
+        with patch.object(sched, "mark_job_run"), \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            sched.sweep_stale_inflight([job])
+
+        assert owner_event.is_set()
+        assert fut.cancelled()
+        # Owner bookkeeping goes too, so a late cancel() cannot find a stale entry.
+        assert key not in sched._running_registration_owners
+
+    def test_slot_starved_release_logs_reason_and_future_state(self, tmp_path, caplog):
+        """The probe signal must carry ``reason=slot-starved`` and
+        ``future=queued-for-slot`` so the pending_slot storm is diagnosable
+        from the forced-release log line alone."""
+        import logging
+
+        job = _job(minutes=30, job_id="slot-starved-log")
+        _inject_queued_for_slot_claim(job["id"], tmp_path, age_seconds=5 * 60 * 60)
+
+        with caplog.at_level(logging.WARNING, logger="cron.scheduler"), \
+             patch.object(sched, "mark_job_run"), \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            sched.sweep_stale_inflight([job])
+
+        lines = [r for r in caplog.records
+                 if getattr(r, "msg", "") and "event=forced_release" in str(r.msg)]
+        assert lines, f"no forced_release log line; got {[r.msg for r in caplog.records]}"
+        record = lines[-1]
+        assert record.args[0] == "slot-starved"
+        assert record.args[5] == "queued-for-slot"
+
+    def test_slot_starved_release_writes_last_error(self, tmp_path):
+        """No ledger row exists for a never-started claim, so ``last_error`` is
+        how the release surfaces to the operator."""
+        job = _job(minutes=30)
+        _inject_queued_for_slot_claim(job["id"], tmp_path, age_seconds=5 * 60 * 60)
+
+        with patch.object(sched, "mark_job_run") as mark, \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            sched.sweep_stale_inflight([job])
+
+        mark.assert_called_once()
+        args, kwargs = mark.call_args
+        assert args[0] == job["id"]
+        assert args[1] is False
+        assert "force-released" in args[2]
+
+    def test_young_queued_for_slot_claim_is_not_released(self, tmp_path):
+        """A submission still waiting for a slot inside its allowance is healthy
+        contention — releasing it would double-dispatch a running job."""
+        job = _job(minutes=30)
+        _inject_queued_for_slot_claim(job["id"], tmp_path, age_seconds=60)
+
+        with patch.object(sched, "mark_job_run") as mark, \
+             patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            assert sched.sweep_stale_inflight([job]) == []
+        assert job["id"] in sched.get_running_job_ids() or \
+            sched.is_job_running(job["id"], home=tmp_path)
+        mark.assert_not_called()
+        assert sched.get_inflight_guard_stats()["forced_releases"] == 0
+
+    def test_started_worker_is_never_slot_starved(self, tmp_path):
+        """A future that DID become ``started`` is genuinely running the job —
+        the sweep must never treat real work as a starved slot."""
+        import concurrent.futures
+        import threading
+
+        job = _job(minutes=30)
+        key = sched._inflight_key(job["id"], tmp_path)
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        sched._running_job_ids.add(key)
+        sched._running_since[key] = time.time() - 10 * 60 * 60  # 10h old
+        sched._running_futures[key] = fut
+        sched._started_job_ids.add(key)
+        sched._running_registration_owners[key] = threading.Event()
+
+        with patch.object(sched, "_get_hermes_home", return_value=tmp_path):
+            assert sched.sweep_stale_inflight([job]) == []
+        assert job["id"] in sched.get_running_job_ids()
+        assert not sched._running_registration_owners[key].is_set()
+        assert not fut.cancelled()
+        fut.set_result(True)

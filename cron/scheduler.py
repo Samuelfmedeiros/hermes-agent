@@ -1066,7 +1066,18 @@ def _record_stale_release(job: dict, job_id: str, age: float, allowance: float, 
     """WARNING log + probe record for one forced release, then ``last_error`` unless the ledger
     already holds the run's real outcome or the job has a finite repeat budget."""
     name = job.get("name") or job_id
-    future_state = "pending" if fut is _FUTURE_PENDING else "missing" if fut is None else "finished"
+    if fut is _FUTURE_PENDING:
+        future_state = "pending"
+    elif fut is None:
+        future_state = "missing"
+    elif reason == "slot-starved":
+        # A slot-starved claim is live-but-not-started at release time; the sweep
+        # cancels it itself, so ``done()`` would mislabel it as ``finished``.
+        future_state = "queued-for-slot"
+    elif fut.done():
+        future_state = "finished"
+    else:
+        future_state = "running"
     logger.warning(
         "cron.inflight.forced_release event=forced_release reason=%s job='%s' "
         "id=%s age=%.0fs allowance=%.0fs future=%s — stale in-flight claim "
@@ -1101,9 +1112,13 @@ def sweep_stale_inflight(due_jobs: Optional[list] = None) -> list:
     """Force-release in-flight claims that can no longer be making progress; returns released ids.
 
     Stale = older than ``max(2 * interval, floor)`` AND (no live future — submit path hung before
-    ``pool.submit`` returned — or finished without discarding the id) — or the claim's OWN ledger
+    ``pool.submit`` returned — finished without discarding the id — or queued-for-slot: a live
+    future whose worker never became ``started`` and is parked waiting for a GLOBAL host slot,
+    starving every later fire behind its dedup claim) — or the claim's OWN ledger
     row is terminal regardless of age. Each release logs WARNING ``event=forced_release``, bumps
-    the probe counter, mirrors JSONL, and writes ``last_error``.
+    the probe counter, mirrors JSONL, and writes ``last_error``. A queued-for-slot release also
+    signals the worker's registration event and cancels its future, so the parked worker aborts
+    instead of double-dispatching the job when a slot frees.
     """
     global _forced_release_count
 
@@ -1132,25 +1147,47 @@ def sweep_stale_inflight(due_jobs: Optional[list] = None) -> list:
             if interval_minutes:
                 allowance = max(allowance, 2.0 * interval_minutes * 60.0)
             fut = _running_futures.get(key)
+            slot_starved = False
             if fut is _FUTURE_PENDING:
                 # Submit path hung before ``pool.submit`` returned — the wedge class; release it.
                 pass
             elif fut is not None and not fut.done():
-                continue  # genuinely still executing
-            # Ledger reconciliation: a terminal row belonging to THIS claim proves it stale even
-            # inside its age allowance. Row must be this claim's, else a recurring job's previous
-            # run would double-dispatch a fresh claim.
-            latest = _latest.get(job_id)
-            if (
-                latest is not None
-                and latest.get("status") in _terminal_states
-                and _row_belongs_to_claim(latest, started)
-            ):
-                reason = "ledger-terminal"
-            elif age >= allowance:
-                reason = "age"
+                if key in _started_job_ids:
+                    continue  # genuinely still executing
+                # Queued submission parked in ``_acquire_host_slot``: the worker is waiting for the
+                # GLOBAL slot while the dedup claim blocks every later fire ("already running —
+                # skipping"). With 2 host slots and a wedge elsewhere, the wait never ends — the
+                # pending_slot storm. Past allowance this IS the wedge, not healthy work.
+                if age < allowance:
+                    continue
+                slot_starved = True
+            if not slot_starved:
+                # Ledger reconciliation: a terminal row belonging to THIS claim proves it stale even
+                # inside its age allowance. Row must be this claim's, else a recurring job's previous
+                # run would double-dispatch a fresh claim.
+                latest = _latest.get(job_id)
+                if (
+                    latest is not None
+                    and latest.get("status") in _terminal_states
+                    and _row_belongs_to_claim(latest, started)
+                ):
+                    reason = "ledger-terminal"
+                elif age >= allowance:
+                    reason = "age"
+                else:
+                    continue
             else:
-                continue
+                reason = "slot-starved"
+            if slot_starved:
+                # A slot-starved claim owns a live worker parked in ``_acquire_host_slot``.
+                # Signal its registration event (same atomic pattern as cancel_queued_jobs)
+                # so the worker aborts instead of running the job when a slot frees — that
+                # would double-dispatch — and cancel the future if the pool never picked it up.
+                _owner = _running_registration_owners.get(key)
+                if isinstance(_owner, threading.Event):
+                    _owner.set()
+                with contextlib.suppress(Exception):
+                    fut.cancel()
             _running_registration_owners.pop(key, None)
             _running_job_ids.discard(key)
             _started_job_ids.discard(key)
