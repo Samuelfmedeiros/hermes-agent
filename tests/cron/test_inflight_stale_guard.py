@@ -637,7 +637,7 @@ class TestSlotStarvedRelease:
         registered again — the refire that was being starved actually happens."""
         job = _job()
         job_id = job["id"]
-        fut, event = self._inject_queued_claim(job_id, tmp_path)
+        self._inject_queued_claim(job_id, tmp_path)
 
         with patch.object(sched, "mark_job_run") as mark, \
              patch.object(sched, "_get_hermes_home", return_value=tmp_path):
@@ -693,10 +693,8 @@ class TestSlotStarvedRelease:
 
     def test_queued_for_slot_claim_is_released_past_allowance(self, tmp_path):
         """The core release: claim, future, age bookkeeping all cleared."""
-        import concurrent.futures  # noqa: F401  (documents the future type)
-
         job = _job(minutes=30)
-        key, fut, owner_event = _inject_queued_for_slot_claim(
+        key, _fut, _owner_event = _inject_queued_for_slot_claim(
             job["id"], tmp_path, age_seconds=5 * 60 * 60)
 
         with patch.object(sched, "mark_job_run"), \
@@ -761,7 +759,7 @@ class TestSlotStarvedRelease:
             sched.sweep_stale_inflight([job])
 
         mark.assert_called_once()
-        args, kwargs = mark.call_args
+        args, _kwargs = mark.call_args
         assert args[0] == job["id"]
         assert args[1] is False
         assert "force-released" in args[2]
