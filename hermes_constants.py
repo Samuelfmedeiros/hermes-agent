@@ -889,6 +889,55 @@ def profile_cli_selector() -> str:
     return "-p default " if sticky and sticky != "default" else ""
 
 
+# POSIX ACL xattr layout (Linux): uint32 version, then 8-byte entries
+# (tag:uint16, perm:uint16, id:uint32). ACL_USER=0x02, ACL_MASK=0x10.
+_ACL_XATTR = "system.posix_acl_access"
+_ACL_USER = 0x02
+_ACL_MASK = 0x10
+
+
+def _acl_entries(raw: bytes):
+    """Itera (tag, perm, id) de um xattr system.posix_acl_access."""
+    import struct
+
+    for off in range(4, len(raw) - 7, 8):
+        yield struct.unpack_from("<HHI", raw, off)
+
+
+def _restore_named_user_acl_mask(path: Path, before: bytes | None) -> None:
+    """`chmod 0700` zera a mask POSIX ACL, anulando `user:<agente>:r-x`.
+
+    Medido em 22/12/2026: `secure_parent_dir` rodava a cada ~10s no cron
+    scheduler e derrubava `mask::r-x` -> `mask::---`, deixando user:muse com
+    `#effective:---` e quebrando roteamentos A2A. Restaura SOMENTE a mask
+    anterior quando ha ACL de usuario nomeado (sem abrir group/other).
+    """
+    import struct
+
+    if not before:
+        return
+    entries = list(_acl_entries(before))
+    nomeados = [perm for tag, perm, _ in entries if tag == _ACL_USER]
+    if not nomeados:
+        return
+    mask = next((perm for tag, perm, _ in entries if tag == _ACL_MASK), None)
+    # Se outro processo com codigo antigo ja zerou a mask antes deste chamador,
+    # deriva a mask da uniao das permissoes dos usuarios nomeados (ex.: r-x=5).
+    if not mask:
+        mask = 0
+        for perm in nomeados:
+            mask |= perm
+    if not mask:
+        return
+    with contextlib.suppress(OSError, AttributeError):
+        atual = bytearray(os.getxattr(path, _ACL_XATTR))
+        for off in range(4, len(atual) - 7, 8):
+            if struct.unpack_from("<H", atual, off)[0] == _ACL_MASK:
+                struct.pack_into("<H", atual, off + 2, mask)
+                os.setxattr(path, _ACL_XATTR, bytes(atual))
+                return
+
+
 def secure_parent_dir(path: Path) -> None:
     """Chmod ``0o700`` on *path*'s parent, refusing ``/`` and top-level dirs (misresolved HERMES_HOME)."""
     parent = path.parent.resolve()
@@ -906,8 +955,12 @@ def secure_parent_dir(path: Path) -> None:
             "normally stored under the hermes home directory instead.", parent, _INSTALL_ROOT,
         )
         return
+    acl_before = None
+    with contextlib.suppress(OSError, AttributeError):
+        acl_before = os.getxattr(parent, _ACL_XATTR)
     with contextlib.suppress(OSError):
         os.chmod(parent, 0o700)
+    _restore_named_user_acl_mask(parent, acl_before)
 
 
 def _norm_home_path(path: str | None) -> str:
@@ -1251,8 +1304,12 @@ def ensure_private_store(path: str | Path, *, home: str | Path | None = None) ->
     target = make_user_dir(path, mode=0o700 if private else 0o777, parents=True, exist_ok=True)
     if not private:
         return -1
+    acl_before = None
+    with contextlib.suppress(OSError, AttributeError):
+        acl_before = os.getxattr(target, _ACL_XATTR)
     with contextlib.suppress(OSError, NotImplementedError):
         os.chmod(target, 0o700)
+    _restore_named_user_acl_mask(target, acl_before)
     return 0o077
 
 
